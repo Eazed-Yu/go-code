@@ -1,0 +1,7 @@
+.go-code.yaml
+.env
+bin/
+dist/
+*.exe
+*.test
+coverage.out

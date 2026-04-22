@@ -1,0 +1,23 @@
+app:
+  name: "go-code"
+  env: "dev"
+
+log:
+  level: "info"
+
+assistant:
+  system_prompt: |
+    你是一个在终端中工作的中文编码助手。
+    优先通过命令完成真实操作，避免空泛建议。
+  max_history: 20
+  temperature: 0.2
+  max_tokens: 2048
+  max_tool_rounds: 50
+  tool_timeout_sec: 120
+  max_output_chars: 12000
+
+deepseek:
+  base_url: "https://api.deepseek.com"
+  api_key: "replace-with-your-deepseek-api-key"
+  model: "deepseek-chat"
+  request_timeout_sec: 120
