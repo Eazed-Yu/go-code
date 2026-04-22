@@ -34,8 +34,10 @@ func TestCreateCompletionStreamContent(t *testing.T) {
 		Model:      "deepseek-chat",
 		Messages:   []agentapp.DomainMessage{{Role: "user", Content: "hi"}},
 		ToolChoice: "auto",
-	}, func(event agentapp.AssistantDeltaEvent) {
-		streamed.WriteString(event.Content)
+	}, agentapp.CompletionStreamHandlers{
+		AssistantDelta: func(event agentapp.AssistantDeltaEvent) {
+			streamed.WriteString(event.Content)
+		},
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -64,13 +66,25 @@ func TestCreateCompletionStreamToolCalls(t *testing.T) {
 		RequestTimeoutSec: 30,
 	}, slog.Default())
 
+	var tentativeName string
 	resp, err := client.CreateCompletion(context.Background(), agentapp.CompletionInput{
-		Model:      "deepseek-chat",
-		Messages:   []agentapp.DomainMessage{{Role: "user", Content: "hi"}},
+		Model:    "deepseek-chat",
+		Messages: []agentapp.DomainMessage{{Role: "user", Content: "hi"}},
+		Tools: []agentapp.ToolSpec{
+			{Name: "run_command"},
+			{Name: "edit_file"},
+		},
 		ToolChoice: "auto",
-	}, nil)
+	}, agentapp.CompletionStreamHandlers{
+		ToolCallDelta: func(event agentapp.ToolCallDeltaEvent) {
+			tentativeName = event.ResolvedName
+		},
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if tentativeName != "run_command" {
+		t.Fatalf("unexpected tentative tool name: %q", tentativeName)
 	}
 	if len(resp.Message.ToolCalls) != 1 {
 		t.Fatalf("expected 1 tool call, got %d", len(resp.Message.ToolCalls))

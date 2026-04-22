@@ -193,7 +193,7 @@ func (c *Client) Chat(ctx context.Context, req chat.Request, temperature float64
 	return chat.Response{Content: content}, nil
 }
 
-func (c *Client) CreateCompletion(ctx context.Context, req agentapp.CompletionInput, output agentapp.AssistantOutputHandler) (agentapp.CompletionOutput, error) {
+func (c *Client) CreateCompletion(ctx context.Context, req agentapp.CompletionInput, output agentapp.CompletionStreamHandler) (agentapp.CompletionOutput, error) {
 	payload := toolCompletionRequest{
 		Model:      req.Model,
 		Messages:   mapMessages(req.Messages),
@@ -235,10 +235,10 @@ func (c *Client) CreateCompletion(ctx context.Context, req agentapp.CompletionIn
 		}
 		return agentapp.CompletionOutput{}, fmt.Errorf("deepseek HTTP error: %s", httpResp.Status)
 	}
-	return readStreamingCompletion(httpResp.Body, output)
+	return readStreamingCompletion(httpResp.Body, req.Tools, output)
 }
 
-func readStreamingCompletion(body io.Reader, output agentapp.AssistantOutputHandler) (agentapp.CompletionOutput, error) {
+func readStreamingCompletion(body io.Reader, tools []agentapp.ToolSpec, output agentapp.CompletionStreamHandler) (agentapp.CompletionOutput, error) {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
@@ -274,7 +274,7 @@ func readStreamingCompletion(body io.Reader, output agentapp.AssistantOutputHand
 			if choice.Delta.Content != "" {
 				message.Content += choice.Delta.Content
 				if output != nil {
-					output(agentapp.AssistantDeltaEvent{
+					output.OnAssistantDelta(agentapp.AssistantDeltaEvent{
 						Content:   choice.Delta.Content,
 						Timestamp: time.Now(),
 					})
@@ -299,6 +299,18 @@ func readStreamingCompletion(body io.Reader, output agentapp.AssistantOutputHand
 				if tc.Function.Arguments != "" {
 					call.Arguments += tc.Function.Arguments
 				}
+				if output != nil {
+					resolvedName, tentative := resolveToolNameCandidate(call.Name, tools)
+					output.OnToolCallDelta(agentapp.ToolCallDeltaEvent{
+						Index:            tc.Index,
+						CallID:           call.ID,
+						RawName:          call.Name,
+						ResolvedName:     resolvedName,
+						ArgumentsPreview: previewArguments(call.Arguments),
+						IsTentative:      tentative,
+						Timestamp:        time.Now(),
+					})
+				}
 			}
 		}
 	}
@@ -316,6 +328,38 @@ func readStreamingCompletion(body io.Reader, output agentapp.AssistantOutputHand
 		return agentapp.CompletionOutput{}, fmt.Errorf("deepseek returned empty choices")
 	}
 	return agentapp.CompletionOutput{Message: message}, nil
+}
+
+func resolveToolNameCandidate(raw string, tools []agentapp.ToolSpec) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", true
+	}
+	var matched string
+	count := 0
+	for _, tool := range tools {
+		if strings.HasPrefix(tool.Name, raw) {
+			matched = tool.Name
+			count++
+		}
+		if tool.Name == raw {
+			return tool.Name, false
+		}
+	}
+	if count == 1 {
+		return matched, true
+	}
+	return raw, true
+}
+
+func previewArguments(v string) string {
+	v = strings.Join(strings.Fields(strings.ReplaceAll(strings.ReplaceAll(v, "\r", " "), "\n", " ")), " ")
+	const limit = 80
+	runes := []rune(v)
+	if len(runes) <= limit {
+		return v
+	}
+	return string(runes[:limit-1]) + "…"
 }
 
 func mapMessages(in []agentapp.DomainMessage) []toolCompletionMessage {

@@ -26,6 +26,10 @@ type assistantFinishMsg struct {
 	event agentapp.AssistantFinishEvent
 }
 
+type toolCallDeltaMsg struct {
+	event agentapp.ToolCallDeltaEvent
+}
+
 type toolStartMsg struct {
 	event agentapp.ToolStartEvent
 }
@@ -69,6 +73,9 @@ type model struct {
 	assistantSince   time.Time
 	assistantContent string
 	assistantDoneAt  time.Time
+	pendingToolName  string
+	pendingToolArgs  string
+	pendingToolAt    time.Time
 
 	toolHistory     []toolHistoryItem
 	lastToolStarted time.Time
@@ -94,6 +101,9 @@ func RunPrompt(ctx context.Context, svc *agentapp.Service, session *agentapp.Ses
 			},
 			AssistantDelta: func(event agentapp.AssistantDeltaEvent) {
 				eventCh <- assistantDeltaMsg{event: event}
+			},
+			ToolCallDelta: func(event agentapp.ToolCallDeltaEvent) {
+				eventCh <- toolCallDeltaMsg{event: event}
 			},
 			AssistantFinish: func(event agentapp.AssistantFinishEvent) {
 				eventCh <- assistantFinishMsg{event: event}
@@ -182,11 +192,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.assistantDoneAt = time.Time{}
 		m.assistantState = "生成中"
 		m.assistantContent = ""
+		m.pendingToolName = ""
+		m.pendingToolArgs = ""
+		m.pendingToolAt = time.Time{}
 		return m, waitEventCmd(m.eventCh)
 	case assistantDeltaMsg:
 		if msg.event.Content != "" {
 			m.assistantContent += msg.event.Content
 		}
+		return m, waitEventCmd(m.eventCh)
+	case toolCallDeltaMsg:
+		name := msg.event.ResolvedName
+		if strings.TrimSpace(name) == "" {
+			name = msg.event.RawName
+		}
+		m.pendingToolName = name
+		m.pendingToolArgs = msg.event.ArgumentsPreview
+		m.pendingToolAt = msg.event.Timestamp
+		m.assistantState = "准备调用工具"
 		return m, waitEventCmd(m.eventCh)
 	case assistantFinishMsg:
 		m.assistantSince = msg.event.StartedAt
@@ -201,6 +224,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, waitEventCmd(m.eventCh)
 	case toolStartMsg:
+		m.pendingToolName = ""
+		m.pendingToolArgs = ""
+		m.pendingToolAt = time.Time{}
 		item := toolHistoryItem{
 			callID:      msg.event.CallID,
 			title:       msg.event.Title,
@@ -301,6 +327,9 @@ func (m model) renderSummary(width int) string {
 		renderMetaLine("最近工具", formatWindowDuration(m.lastToolStarted, m.lastToolDoneAt)),
 		renderMetaLine("回复长度", fmt.Sprintf("%d 字符", len([]rune(strings.TrimSpace(m.assistantContent))))),
 	}
+	if m.pendingToolName != "" {
+		meta = append(meta, renderMetaLine("预测工具", m.pendingToolName))
+	}
 
 	return lipgloss.JoinVertical(lipgloss.Left,
 		strings.Join(stats, "  "),
@@ -312,6 +341,13 @@ func (m model) renderReply(width int) string {
 	lines := []string{
 		joinLeftRight("LLM 回复", formatWindowDuration(m.assistantSince, m.assistantDoneAt), width-2),
 		mutedStyle().Render("实时正文"),
+	}
+	if m.pendingToolName != "" {
+		pending := "即将调用: " + m.pendingToolName
+		if m.pendingToolArgs != "" {
+			pending += "  ·  参数预览: " + m.pendingToolArgs
+		}
+		lines = append(lines, mutedStyle().Render(foldText(pending, width*2)))
 	}
 
 	replyText := strings.TrimSpace(m.assistantContent)

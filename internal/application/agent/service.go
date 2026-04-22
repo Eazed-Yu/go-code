@@ -16,7 +16,7 @@ const (
 )
 
 type LLMClient interface {
-	CreateCompletion(ctx context.Context, req CompletionInput, output AssistantOutputHandler) (CompletionOutput, error)
+	CreateCompletion(ctx context.Context, req CompletionInput, output CompletionStreamHandler) (CompletionOutput, error)
 }
 
 type ToolExecutor interface {
@@ -129,14 +129,25 @@ func (s *Service) RunPrompt(ctx context.Context, session *Session, prompt string
 			Messages:   session.History,
 			Tools:      BuiltinTools(),
 			ToolChoice: "auto",
-		}, func(event AssistantDeltaEvent) {
-			if hook == nil {
-				return
-			}
-			if event.Timestamp.IsZero() {
-				event.Timestamp = time.Now()
-			}
-			hook.OnAssistantDelta(event)
+		}, CompletionStreamHandlers{
+			AssistantDelta: func(event AssistantDeltaEvent) {
+				if hook == nil {
+					return
+				}
+				if event.Timestamp.IsZero() {
+					event.Timestamp = time.Now()
+				}
+				hook.OnAssistantDelta(event)
+			},
+			ToolCallDelta: func(event ToolCallDeltaEvent) {
+				if hook == nil {
+					return
+				}
+				if event.Timestamp.IsZero() {
+					event.Timestamp = time.Now()
+				}
+				hook.OnToolCallDelta(event)
+			},
 		})
 		if err != nil {
 			return "", err

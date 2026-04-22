@@ -8,9 +8,15 @@ import (
 
 type fakeLLMClient struct{}
 
-func (f *fakeLLMClient) CreateCompletion(ctx context.Context, req CompletionInput, output AssistantOutputHandler) (CompletionOutput, error) {
+func (f *fakeLLMClient) CreateCompletion(ctx context.Context, req CompletionInput, output CompletionStreamHandler) (CompletionOutput, error) {
 	if output != nil {
-		output(AssistantDeltaEvent{Content: "partial"})
+		output.OnAssistantDelta(AssistantDeltaEvent{Content: "partial"})
+		output.OnToolCallDelta(ToolCallDeltaEvent{
+			Index:        0,
+			RawName:      "run_",
+			ResolvedName: "run_command",
+			IsTentative:  true,
+		})
 	}
 	return CompletionOutput{}, nil
 }
@@ -182,6 +188,7 @@ func TestRunPromptTriggersAssistantHooks(t *testing.T) {
 
 	var started bool
 	var delta bool
+	var toolIntent bool
 	var finished bool
 	_, err := svc.RunPrompt(context.Background(), &session, "hello", HookFuncs{
 		AssistantStart: func(event AssistantStartEvent) {
@@ -192,6 +199,11 @@ func TestRunPromptTriggersAssistantHooks(t *testing.T) {
 				delta = true
 			}
 		},
+		ToolCallDelta: func(event ToolCallDeltaEvent) {
+			if event.ResolvedName == "run_command" && event.IsTentative {
+				toolIntent = true
+			}
+		},
 		AssistantFinish: func(event AssistantFinishEvent) {
 			finished = true
 		},
@@ -199,7 +211,7 @@ func TestRunPromptTriggersAssistantHooks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !started || !delta || !finished {
-		t.Fatalf("assistant hook sequence incomplete: started=%t delta=%t finished=%t", started, delta, finished)
+	if !started || !delta || !toolIntent || !finished {
+		t.Fatalf("assistant hook sequence incomplete: started=%t delta=%t toolIntent=%t finished=%t", started, delta, toolIntent, finished)
 	}
 }

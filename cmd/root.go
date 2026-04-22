@@ -262,6 +262,21 @@ func (h consoleHook) OnAssistantDelta(event agentapp.AssistantDeltaEvent) {
 	_, _ = fmt.Fprint(h.out, line)
 }
 
+func (h consoleHook) OnToolCallDelta(event agentapp.ToolCallDeltaEvent) {
+	name := event.ResolvedName
+	if strings.TrimSpace(name) == "" {
+		name = event.RawName
+	}
+	if strings.TrimSpace(name) == "" {
+		return
+	}
+	preview := ""
+	if strings.TrimSpace(event.ArgumentsPreview) != "" {
+		preview = " | " + foldConsole(event.ArgumentsPreview, 80)
+	}
+	_, _ = fmt.Fprintf(h.out, "\n[assistant:tool] %s%s\n", name, preview)
+}
+
 func (h consoleHook) OnAssistantFinish(event agentapp.AssistantFinishEvent) {
 	_, _ = fmt.Fprintf(h.out, "\n[assistant:end] %s\n", event.Duration.Round(100*time.Millisecond).String())
 }

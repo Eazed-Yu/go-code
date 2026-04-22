@@ -3,11 +3,33 @@ package agent
 import "time"
 
 type ToolOutputHandler func(ToolOutputEvent)
-type AssistantOutputHandler func(AssistantDeltaEvent)
+
+type CompletionStreamHandler interface {
+	OnAssistantDelta(AssistantDeltaEvent)
+	OnToolCallDelta(ToolCallDeltaEvent)
+}
+
+type CompletionStreamHandlers struct {
+	AssistantDelta func(AssistantDeltaEvent)
+	ToolCallDelta  func(ToolCallDeltaEvent)
+}
+
+func (h CompletionStreamHandlers) OnAssistantDelta(event AssistantDeltaEvent) {
+	if h.AssistantDelta != nil {
+		h.AssistantDelta(event)
+	}
+}
+
+func (h CompletionStreamHandlers) OnToolCallDelta(event ToolCallDeltaEvent) {
+	if h.ToolCallDelta != nil {
+		h.ToolCallDelta(event)
+	}
+}
 
 type Hook interface {
 	OnAssistantStart(AssistantStartEvent)
 	OnAssistantDelta(AssistantDeltaEvent)
+	OnToolCallDelta(ToolCallDeltaEvent)
 	OnAssistantFinish(AssistantFinishEvent)
 	OnToolStart(ToolStartEvent)
 	OnToolOutput(ToolOutputEvent)
@@ -17,6 +39,7 @@ type Hook interface {
 type HookFuncs struct {
 	AssistantStart  func(AssistantStartEvent)
 	AssistantDelta  func(AssistantDeltaEvent)
+	ToolCallDelta   func(ToolCallDeltaEvent)
 	AssistantFinish func(AssistantFinishEvent)
 	ToolStart       func(ToolStartEvent)
 	ToolOutput      func(ToolOutputEvent)
@@ -32,6 +55,12 @@ func (h HookFuncs) OnAssistantStart(event AssistantStartEvent) {
 func (h HookFuncs) OnAssistantDelta(event AssistantDeltaEvent) {
 	if h.AssistantDelta != nil {
 		h.AssistantDelta(event)
+	}
+}
+
+func (h HookFuncs) OnToolCallDelta(event ToolCallDeltaEvent) {
+	if h.ToolCallDelta != nil {
+		h.ToolCallDelta(event)
 	}
 }
 
@@ -66,6 +95,16 @@ type AssistantStartEvent struct {
 type AssistantDeltaEvent struct {
 	Content   string
 	Timestamp time.Time
+}
+
+type ToolCallDeltaEvent struct {
+	Index            int
+	CallID           string
+	RawName          string
+	ResolvedName     string
+	ArgumentsPreview string
+	IsTentative      bool
+	Timestamp        time.Time
 }
 
 type AssistantFinishEvent struct {
