@@ -12,7 +12,10 @@ import (
 	agentapp "github.com/eazed/go-code/internal/application/agent"
 )
 
-const maxToolHistory = 6
+const (
+	maxToolHistory     = 8
+	visibleToolHistory = 2
+)
 
 type assistantStartMsg struct {
 	event agentapp.AssistantStartEvent
@@ -66,6 +69,7 @@ type model struct {
 	eventCh              <-chan tea.Msg
 	spinner              spinner.Model
 	width                int
+	animFrame            int
 	selectedHistoryIndex int
 	detailExpanded       bool
 
@@ -186,6 +190,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.done {
 			return m, nil
 		}
+		m.animFrame = (m.animFrame + 1) % 4
 		return m, tickCmd()
 	case assistantStartMsg:
 		m.assistantSince = msg.event.StartedAt
@@ -209,7 +214,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pendingToolName = name
 		m.pendingToolArgs = msg.event.ArgumentsPreview
 		m.pendingToolAt = msg.event.Timestamp
-		m.assistantState = "准备调用工具"
+		m.assistantState = "正在执行工具"
 		return m, waitEventCmd(m.eventCh)
 	case assistantFinishMsg:
 		m.assistantSince = msg.event.StartedAt
@@ -289,29 +294,16 @@ func (m model) View() string {
 	contentWidth := maxInt(72, width-4)
 
 	theme := uiTheme()
-	header := theme.header.Render(m.renderHeader(contentWidth))
 	summary := theme.panel.Render(m.renderSummary(contentWidth - 4))
-	reply := theme.replyPanel.Render(m.renderReply(contentWidth - 4))
 	tools := theme.panel.Render(m.renderTools(contentWidth - 4))
+	reply := theme.replyPanel.Render(m.renderReply(contentWidth - 4))
 
 	hint := theme.footer.Render("Ctrl+C 取消  ·  ↑/↓ 选择工具  ·  Enter 展开详情")
 	if m.done {
 		hint = theme.footer.Render("执行完成")
 	}
 
-	return lipgloss.JoinVertical(lipgloss.Left, header, summary, reply, tools, hint)
-}
-
-func (m model) renderHeader(width int) string {
-	title := "go-code 控制台"
-	if !m.done {
-		title = fmt.Sprintf("%s %s", m.spinner.View(), title)
-	}
-	stage := m.assistantState
-	if m.runErr != nil {
-		stage = "执行错误"
-	}
-	return joinLeftRight(title, stage, width-2)
+	return lipgloss.JoinVertical(lipgloss.Left, summary, tools, reply, hint)
 }
 
 func (m model) renderSummary(width int) string {
@@ -328,7 +320,7 @@ func (m model) renderSummary(width int) string {
 		renderMetaLine("回复长度", fmt.Sprintf("%d 字符", len([]rune(strings.TrimSpace(m.assistantContent))))),
 	}
 	if m.pendingToolName != "" {
-		meta = append(meta, renderMetaLine("预测工具", m.pendingToolName))
+		meta = append(meta, renderMetaLine("执行工具", m.pendingToolName))
 	}
 
 	return lipgloss.JoinVertical(lipgloss.Left,
@@ -343,11 +335,11 @@ func (m model) renderReply(width int) string {
 		mutedStyle().Render("实时正文"),
 	}
 	if m.pendingToolName != "" {
-		pending := "即将调用: " + m.pendingToolName
+		pending := liveAccent(m.animFrame) + " 正在执行工具: " + m.pendingToolName
 		if m.pendingToolArgs != "" {
-			pending += "  ·  参数预览: " + m.pendingToolArgs
+			pending += "  ·  参数流: " + tailText(m.pendingToolArgs, maxInt(24, width-18))
 		}
-		lines = append(lines, mutedStyle().Render(foldText(pending, width*2)))
+		lines = append(lines, liveStyle().Render(pending))
 	}
 
 	replyText := strings.TrimSpace(m.assistantContent)
@@ -355,7 +347,25 @@ func (m model) renderReply(width int) string {
 		replyText = "等待模型输出..."
 	}
 	lines = append(lines, blockText(replyText, width-2, 8)...)
+	lines = append(lines, "")
+	lines = append(lines, m.renderReplyStatusBar(width-2))
 	return strings.Join(lines, "\n")
+}
+
+func (m model) renderReplyStatusBar(width int) string {
+	left := "go-code 控制台"
+	if !m.done {
+		left = fmt.Sprintf("%s %s", m.spinner.View(), left)
+	}
+	statusParts := []string{"回复状态: " + m.assistantState}
+	if m.pendingToolName != "" {
+		statusParts = append(statusParts, "正在执行工具: "+m.pendingToolName)
+	}
+	if m.runErr != nil {
+		statusParts = append(statusParts, "执行错误")
+	}
+	right := strings.Join(statusParts, "  ·  ")
+	return mutedStyle().Render(joinLeftRight(left, right, width))
 }
 
 func (m model) renderTools(width int) string {
@@ -368,7 +378,7 @@ func (m model) renderTools(width int) string {
 	}
 
 	selected := m.toolHistory[m.selectedHistoryIndex]
-	listWidth := maxInt(26, width/2-2)
+	listWidth := maxInt(30, width/2-6)
 	detailWidth := maxInt(28, width-listWidth-4)
 	listPanel := m.renderToolList(listWidth)
 	detailPanel := m.renderToolDetail(selected, detailWidth)
@@ -378,16 +388,24 @@ func (m model) renderTools(width int) string {
 
 func (m model) renderToolList(width int) string {
 	lines := []string{mutedStyle().Render("最近工具")}
-	for idx, item := range m.toolHistory {
-		marker := "  "
+	start, end := visibleHistoryRange(len(m.toolHistory), m.selectedHistoryIndex, visibleToolHistory)
+	for idx := start; idx < end; idx++ {
+		item := m.toolHistory[idx]
+		marker := " "
 		if idx == m.selectedHistoryIndex {
-			marker = "▌ "
+			marker = "▌"
 		}
 		state := statusBadge(item.state)
-		title := fitWidth(item.title, width-12)
-		duration := fitWidth(toolDuration(item).Round(100*time.Millisecond).String(), 10)
-		lines = append(lines, fmt.Sprintf("%s%s %s", marker, state, title))
-		lines = append(lines, mutedStyle().Render(fitWidth("  "+duration+" · "+foldText(item.streamLine, width-4), width)))
+		duration := toolDuration(item).Round(100 * time.Millisecond).String()
+		title := item.title
+		if item.state == "执行中" {
+			title = liveAccent(m.animFrame) + " " + title
+		}
+		line := fmt.Sprintf("%s%s %s · %s · %s", marker, state, title, duration, tailText(item.streamLine, maxInt(18, width/3)))
+		lines = append(lines, fitWidth(line, width))
+	}
+	if len(m.toolHistory) > visibleToolHistory {
+		lines = append(lines, mutedStyle().Render(fmt.Sprintf("窗口 %d-%d / %d", start+1, end, len(m.toolHistory))))
 	}
 	return lipgloss.NewStyle().
 		Width(width).
@@ -400,13 +418,12 @@ func (m model) renderToolList(width int) string {
 func (m model) renderToolDetail(item toolHistoryItem, width int) string {
 	lines := []string{
 		joinLeftRight(item.title, statusBadge(item.state), width-2),
-		renderMetaLine("耗时", toolDuration(item).Round(100*time.Millisecond).String()),
-		renderMetaLine("摘要", fitWidth(foldText(item.summary, width*2), width-8)),
-		renderMetaLine("最近输出", fitWidth(item.streamLine, width-10)),
+		renderMetaLine("耗时", toolDuration(item).Round(100*time.Millisecond).String()) + "  ·  " + renderMetaLine("摘要", fitWidth(foldText(item.summary, width*2), maxInt(12, width-22))),
+		renderMetaLine("输出", fitWidth(item.streamLine, maxInt(12, width-10))),
 	}
 	if m.detailExpanded {
 		lines = append(lines, mutedStyle().Render("详情"))
-		lines = append(lines, blockText(item.detail, width-2, 8)...)
+		lines = append(lines, blockText(item.detail, width-2, 5)...)
 	} else {
 		lines = append(lines, mutedStyle().Render("按 Enter 展开详情"))
 	}
@@ -611,6 +628,31 @@ func maxInt(a, b int) int {
 	return b
 }
 
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func visibleHistoryRange(total, selected, visible int) (int, int) {
+	if total <= 0 || visible <= 0 {
+		return 0, 0
+	}
+	if total <= visible {
+		return 0, total
+	}
+	start := selected
+	if start > total-visible {
+		start = total - visible
+	}
+	if start < 0 {
+		start = 0
+	}
+	end := minInt(total, start+visible)
+	return start, end
+}
+
 type tone struct {
 	bg string
 	fg string
@@ -652,8 +694,16 @@ func mutedStyle() lipgloss.Style {
 	return lipgloss.NewStyle().Foreground(lipgloss.Color("#74695F"))
 }
 
+func liveStyle() lipgloss.Style {
+	return lipgloss.NewStyle().Foreground(lipgloss.Color("#0B4F8A"))
+}
+
+func liveAccent(frame int) string {
+	frames := []string{"·", "•", "◦", "•"}
+	return frames[frame%len(frames)]
+}
+
 type theme struct {
-	header     lipgloss.Style
 	panel      lipgloss.Style
 	replyPanel lipgloss.Style
 	footer     lipgloss.Style
@@ -662,11 +712,6 @@ type theme struct {
 func uiTheme() theme {
 	border := lipgloss.Color("#CBBBAA")
 	return theme{
-		header: lipgloss.NewStyle().
-			Background(lipgloss.Color("#F4ECDD")).
-			Foreground(lipgloss.Color("#3F352D")).
-			Padding(0, 1).
-			Bold(true),
 		panel: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(border).

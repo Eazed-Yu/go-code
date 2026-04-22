@@ -354,12 +354,7 @@ func resolveToolNameCandidate(raw string, tools []agentapp.ToolSpec) (string, bo
 
 func previewArguments(v string) string {
 	v = strings.Join(strings.Fields(strings.ReplaceAll(strings.ReplaceAll(v, "\r", " "), "\n", " ")), " ")
-	const limit = 80
-	runes := []rune(v)
-	if len(runes) <= limit {
-		return v
-	}
-	return string(runes[:limit-1]) + "…"
+	return v
 }
 
 func mapMessages(in []agentapp.DomainMessage) []toolCompletionMessage {
