@@ -15,6 +15,7 @@ import (
 	"github.com/eazed/go-code/internal/infrastructure/deepseek"
 	"github.com/eazed/go-code/internal/infrastructure/shelltools"
 	"github.com/eazed/go-code/internal/logging"
+	uiruntime "github.com/eazed/go-code/internal/ui/runtime"
 	"github.com/eazed/go-code/internal/version"
 	"github.com/spf13/cobra"
 )
@@ -105,7 +106,9 @@ func runRoot(cmd *cobra.Command, args []string) error {
 		if runErr != nil {
 			return runErr
 		}
-		_, _ = fmt.Fprintf(os.Stdout, "\n[AI]\n%s\n", reply)
+		if printMode {
+			_, _ = fmt.Fprintf(os.Stdout, "\n[AI]\n%s\n", reply)
+		}
 		if printMode {
 			return nil
 		}
@@ -118,9 +121,10 @@ func runRoot(cmd *cobra.Command, args []string) error {
 func runPrompt(ctx context.Context, svc *agentapp.Service, session *agentapp.Session, prompt string) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	return svc.RunPrompt(runCtx, session, prompt, func(line string) {
-		_, _ = fmt.Fprint(os.Stdout, line)
-	})
+	if printMode {
+		return svc.RunPrompt(runCtx, session, prompt, newConsoleHook(os.Stdout))
+	}
+	return uiruntime.RunPrompt(runCtx, svc, session, prompt)
 }
 
 func interactiveLoop(ctx context.Context, svc *agentapp.Service, session *agentapp.Session) error {
@@ -158,7 +162,9 @@ func interactiveLoop(ctx context.Context, svc *agentapp.Service, session *agenta
 			_, _ = fmt.Fprintf(os.Stdout, "\n[错误] %s\n\n", runErr.Error())
 			continue
 		}
-		_, _ = fmt.Fprintf(os.Stdout, "\n[AI]\n%s\n\n", strings.TrimSpace(reply))
+		if printMode {
+			_, _ = fmt.Fprintf(os.Stdout, "\n[AI]\n%s\n\n", strings.TrimSpace(reply))
+		}
 	}
 }
 
@@ -230,4 +236,68 @@ func readPipedInput() string {
 		return ""
 	}
 	return strings.TrimSpace(string(data))
+}
+
+type consoleHook struct {
+	out io.Writer
+}
+
+func newConsoleHook(out io.Writer) agentapp.Hook {
+	return consoleHook{out: out}
+}
+
+func (h consoleHook) OnToolStart(event agentapp.ToolStartEvent) {
+	_, _ = fmt.Fprintf(h.out, "\n[tool:start] %s | %s\n", event.Title, foldConsole(event.Summary, 140))
+}
+
+func (h consoleHook) OnAssistantStart(event agentapp.AssistantStartEvent) {
+	_, _ = fmt.Fprint(h.out, "\n[assistant:start]\n")
+}
+
+func (h consoleHook) OnAssistantDelta(event agentapp.AssistantDeltaEvent) {
+	line := event.Content
+	if line == "" {
+		return
+	}
+	_, _ = fmt.Fprint(h.out, line)
+}
+
+func (h consoleHook) OnAssistantFinish(event agentapp.AssistantFinishEvent) {
+	_, _ = fmt.Fprintf(h.out, "\n[assistant:end] %s\n", event.Duration.Round(100*time.Millisecond).String())
+}
+
+func (h consoleHook) OnToolOutput(event agentapp.ToolOutputEvent) {
+	line := normalizeConsoleLine(event.Content)
+	if line == "" {
+		return
+	}
+	_, _ = fmt.Fprintf(h.out, "[tool:stream] %s\n", foldConsole(line, 140))
+}
+
+func (h consoleHook) OnToolFinish(event agentapp.ToolFinishEvent) {
+	status := "ok"
+	if !event.Result.OK {
+		status = "error"
+	}
+	_, _ = fmt.Fprintf(h.out, "[tool:end] %s | %s | %s\n", event.Title, status, foldConsole(event.Result.Message, 140))
+}
+
+func normalizeConsoleLine(v string) string {
+	v = strings.ReplaceAll(v, "\r", " ")
+	v = strings.ReplaceAll(v, "\n", " ")
+	return strings.Join(strings.Fields(v), " ")
+}
+
+func foldConsole(v string, limit int) string {
+	v = normalizeConsoleLine(v)
+	runes := []rune(v)
+	if len(runes) <= limit || limit <= 0 {
+		return v
+	}
+	head := limit / 2
+	tail := limit - head - 1
+	if tail < 0 {
+		tail = 0
+	}
+	return string(runes[:head]) + "…" + string(runes[len(runes)-tail:])
 }

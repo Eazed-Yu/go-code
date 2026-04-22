@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -15,11 +16,11 @@ const (
 )
 
 type LLMClient interface {
-	CreateCompletion(ctx context.Context, req CompletionInput) (CompletionOutput, error)
+	CreateCompletion(ctx context.Context, req CompletionInput, output AssistantOutputHandler) (CompletionOutput, error)
 }
 
 type ToolExecutor interface {
-	RunCommand(ctx context.Context, sessionCwd, command string, cwd string, timeoutSec int) (ToolExecutionResult, error)
+	RunCommand(ctx context.Context, sessionCwd, command string, cwd string, timeoutSec int, output ToolOutputHandler) (ToolExecutionResult, error)
 	SetWorkingDirectory(sessionCwd, target string) (string, error)
 	EditFile(ctx context.Context, sessionCwd, filePath, oldString, newString string, replaceAll bool) (ToolExecutionResult, error)
 }
@@ -112,21 +113,42 @@ func (s *Service) NewSession(systemPrompt string) Session {
 	}
 }
 
-func (s *Service) RunPrompt(ctx context.Context, session *Session, prompt string, printer func(string)) (string, error) {
+func (s *Service) RunPrompt(ctx context.Context, session *Session, prompt string, hook Hook) (string, error) {
 	session.History = append(session.History, DomainMessage{
 		Role:    "user",
 		Content: prompt,
 	})
 
 	for round := 0; round < s.maxToolRounds; round++ {
+		startedAt := time.Now()
+		if hook != nil {
+			hook.OnAssistantStart(AssistantStartEvent{StartedAt: startedAt})
+		}
 		resp, err := s.client.CreateCompletion(ctx, CompletionInput{
 			Model:      s.model,
 			Messages:   session.History,
 			Tools:      BuiltinTools(),
 			ToolChoice: "auto",
+		}, func(event AssistantDeltaEvent) {
+			if hook == nil {
+				return
+			}
+			if event.Timestamp.IsZero() {
+				event.Timestamp = time.Now()
+			}
+			hook.OnAssistantDelta(event)
 		})
 		if err != nil {
 			return "", err
+		}
+		if hook != nil {
+			finishedAt := time.Now()
+			hook.OnAssistantFinish(AssistantFinishEvent{
+				StartedAt:  startedAt,
+				FinishedAt: finishedAt,
+				Duration:   finishedAt.Sub(startedAt),
+				Message:    resp.Message,
+			})
 		}
 
 		session.History = append(session.History, resp.Message)
@@ -135,7 +157,7 @@ func (s *Service) RunPrompt(ctx context.Context, session *Session, prompt string
 		}
 
 		for _, tc := range resp.Message.ToolCalls {
-			result := s.executeToolCall(ctx, session, tc, printer)
+			result := s.executeToolCall(ctx, session, tc, hook)
 			raw, _ := json.MarshalIndent(result, "", "  ")
 			session.History = append(session.History, DomainMessage{
 				Role:       "tool",
@@ -148,7 +170,7 @@ func (s *Service) RunPrompt(ctx context.Context, session *Session, prompt string
 	return "", fmt.Errorf("exceeded max tool rounds: %d", s.maxToolRounds)
 }
 
-func (s *Service) executeToolCall(ctx context.Context, session *Session, call DomainToolCall, printer func(string)) ToolExecutionResult {
+func (s *Service) executeToolCall(ctx context.Context, session *Session, call DomainToolCall, hook Hook) ToolExecutionResult {
 	args, err := parseArguments(call.Arguments)
 	if err != nil {
 		return ToolExecutionResult{
@@ -173,18 +195,10 @@ func (s *Service) executeToolCall(ctx context.Context, session *Session, call Do
 				Message: "missing command",
 			}
 		}
-		if printer != nil {
-			printer(fmt.Sprintf("\n[tool] run_command\n[cwd] %s\n[command] %s\n", resolvedPath(session.Cwd, cwd), command))
-		}
-		result, execErr := s.tools.RunCommand(ctx, session.Cwd, command, cwd, timeoutSec)
-		if execErr != nil {
-			return ToolExecutionResult{
-				OK:      false,
-				Cwd:     session.Cwd,
-				Message: execErr.Error(),
-			}
-		}
-		return result
+		summary := fmt.Sprintf("cwd=%s command=%s", resolvedPath(session.Cwd, cwd), command)
+		return s.runTool(ctx, call, hook, "命令执行", summary, session.Cwd, func(output ToolOutputHandler) (ToolExecutionResult, error) {
+			return s.tools.RunCommand(ctx, session.Cwd, command, cwd, timeoutSec, output)
+		})
 	case "set_working_directory":
 		target, _ := args["path"].(string)
 		if strings.TrimSpace(target) == "" {
@@ -194,23 +208,29 @@ func (s *Service) executeToolCall(ctx context.Context, session *Session, call Do
 				Message: "missing path",
 			}
 		}
-		if printer != nil {
-			printer(fmt.Sprintf("\n[tool] set_working_directory\n[target] %s\n", resolvedPath(session.Cwd, target)))
-		}
-		next, setErr := s.tools.SetWorkingDirectory(session.Cwd, target)
-		if setErr != nil {
-			return ToolExecutionResult{
-				OK:      false,
-				Cwd:     session.Cwd,
-				Message: setErr.Error(),
+		summary := fmt.Sprintf("target=%s", resolvedPath(session.Cwd, target))
+		result := s.runTool(ctx, call, hook, "目录切换", summary, session.Cwd, func(output ToolOutputHandler) (ToolExecutionResult, error) {
+			next, setErr := s.tools.SetWorkingDirectory(session.Cwd, target)
+			if setErr != nil {
+				return ToolExecutionResult{}, setErr
 			}
-		}
-		session.Cwd = next
-		return ToolExecutionResult{
-			OK:      true,
-			Cwd:     session.Cwd,
-			Message: "working directory updated",
-		}
+			session.Cwd = next
+			if output != nil {
+				output(ToolOutputEvent{
+					CallID:     call.ID,
+					Name:       call.Name,
+					StreamName: "system",
+					Content:    "工作目录已切换到 " + session.Cwd,
+					Timestamp:  time.Now(),
+				})
+			}
+			return ToolExecutionResult{
+				OK:      true,
+				Cwd:     session.Cwd,
+				Message: "working directory updated",
+			}, nil
+		})
+		return result
 	case "edit_file":
 		filePath, _ := args["file_path"].(string)
 		oldString, _ := args["old_string"].(string)
@@ -223,18 +243,19 @@ func (s *Service) executeToolCall(ctx context.Context, session *Session, call Do
 				Message: "missing file_path",
 			}
 		}
-		if printer != nil {
-			printer(fmt.Sprintf("\n[tool] edit_file\n[file] %s\n", resolvedPath(session.Cwd, filePath)))
-		}
-		result, execErr := s.tools.EditFile(ctx, session.Cwd, filePath, oldString, newString, replaceAll)
-		if execErr != nil {
-			return ToolExecutionResult{
-				OK:      false,
-				Cwd:     session.Cwd,
-				Message: execErr.Error(),
+		summary := fmt.Sprintf("file=%s replace_all=%t", resolvedPath(session.Cwd, filePath), replaceAll)
+		return s.runTool(ctx, call, hook, "文件编辑", summary, session.Cwd, func(output ToolOutputHandler) (ToolExecutionResult, error) {
+			if output != nil {
+				output(ToolOutputEvent{
+					CallID:     call.ID,
+					Name:       call.Name,
+					StreamName: "system",
+					Content:    "准备编辑文件 " + resolvedPath(session.Cwd, filePath),
+					Timestamp:  time.Now(),
+				})
 			}
-		}
-		return result
+			return s.tools.EditFile(ctx, session.Cwd, filePath, oldString, newString, replaceAll)
+		})
 	default:
 		return ToolExecutionResult{
 			OK:      false,
@@ -242,6 +263,61 @@ func (s *Service) executeToolCall(ctx context.Context, session *Session, call Do
 			Message: "unknown tool: " + call.Name,
 		}
 	}
+}
+
+func (s *Service) runTool(ctx context.Context, call DomainToolCall, hook Hook, title, summary, cwd string, run func(ToolOutputHandler) (ToolExecutionResult, error)) ToolExecutionResult {
+	startedAt := time.Now()
+	if hook != nil {
+		hook.OnToolStart(ToolStartEvent{
+			CallID:    call.ID,
+			Name:      call.Name,
+			Title:     title,
+			Summary:   summary,
+			Cwd:       cwd,
+			StartedAt: startedAt,
+		})
+	}
+
+	output := func(event ToolOutputEvent) {
+		if hook == nil {
+			return
+		}
+		if event.CallID == "" {
+			event.CallID = call.ID
+		}
+		if event.Name == "" {
+			event.Name = call.Name
+		}
+		if event.Timestamp.IsZero() {
+			event.Timestamp = time.Now()
+		}
+		hook.OnToolOutput(event)
+	}
+
+	result, execErr := run(output)
+	if execErr != nil {
+		result = ToolExecutionResult{
+			OK:      false,
+			Cwd:     cwd,
+			Message: execErr.Error(),
+		}
+	}
+
+	if hook != nil {
+		finishedAt := time.Now()
+		hook.OnToolFinish(ToolFinishEvent{
+			CallID:     call.ID,
+			Name:       call.Name,
+			Title:      title,
+			Summary:    summary,
+			Cwd:        cwd,
+			StartedAt:  startedAt,
+			FinishedAt: finishedAt,
+			Duration:   finishedAt.Sub(startedAt),
+			Result:     result,
+		})
+	}
+	return result
 }
 
 func parseArguments(raw string) (map[string]any, error) {

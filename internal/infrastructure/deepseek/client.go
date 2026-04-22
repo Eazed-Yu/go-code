@@ -1,6 +1,7 @@
 package deepseek
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -58,6 +59,7 @@ type toolCompletionRequest struct {
 	Messages   []toolCompletionMessage `json:"messages"`
 	Tools      []toolSpec              `json:"tools,omitempty"`
 	ToolChoice string                  `json:"tool_choice,omitempty"`
+	Stream     bool                    `json:"stream,omitempty"`
 }
 
 type toolCompletionMessage struct {
@@ -98,6 +100,32 @@ type toolCompletionResponse struct {
 		Type    string `json:"type"`
 		Code    string `json:"code"`
 	} `json:"error,omitempty"`
+}
+
+type toolCompletionChunk struct {
+	Choices []struct {
+		Delta struct {
+			Role      string               `json:"role,omitempty"`
+			Content   string               `json:"content,omitempty"`
+			ToolCalls []toolCallChunkEntry `json:"tool_calls,omitempty"`
+		} `json:"delta"`
+		FinishReason string `json:"finish_reason,omitempty"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    string `json:"code"`
+	} `json:"error,omitempty"`
+}
+
+type toolCallChunkEntry struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id,omitempty"`
+	Type     string `json:"type,omitempty"`
+	Function struct {
+		Name      string `json:"name,omitempty"`
+		Arguments string `json:"arguments,omitempty"`
+	} `json:"function,omitempty"`
 }
 
 func (c *Client) Chat(ctx context.Context, req chat.Request, temperature float64, maxTokens int) (chat.Response, error) {
@@ -165,12 +193,13 @@ func (c *Client) Chat(ctx context.Context, req chat.Request, temperature float64
 	return chat.Response{Content: content}, nil
 }
 
-func (c *Client) CreateCompletion(ctx context.Context, req agentapp.CompletionInput) (agentapp.CompletionOutput, error) {
+func (c *Client) CreateCompletion(ctx context.Context, req agentapp.CompletionInput, output agentapp.AssistantOutputHandler) (agentapp.CompletionOutput, error) {
 	payload := toolCompletionRequest{
 		Model:      req.Model,
 		Messages:   mapMessages(req.Messages),
 		Tools:      mapTools(req.Tools),
 		ToolChoice: req.ToolChoice,
+		Stream:     true,
 	}
 
 	body, err := json.Marshal(payload)
@@ -192,29 +221,101 @@ func (c *Client) CreateCompletion(ctx context.Context, req agentapp.CompletionIn
 	}
 	defer httpResp.Body.Close()
 
-	respBody, err := io.ReadAll(httpResp.Body)
-	if err != nil {
-		return agentapp.CompletionOutput{}, fmt.Errorf("read response: %w", err)
-	}
-
-	var parsed toolCompletionResponse
-	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return agentapp.CompletionOutput{}, fmt.Errorf("unmarshal response: %w", err)
-	}
-
 	if httpResp.StatusCode >= 400 {
+		respBody, readErr := io.ReadAll(httpResp.Body)
+		if readErr != nil {
+			return agentapp.CompletionOutput{}, fmt.Errorf("read response: %w", readErr)
+		}
+		var parsed toolCompletionResponse
+		if err := json.Unmarshal(respBody, &parsed); err != nil {
+			return agentapp.CompletionOutput{}, fmt.Errorf("unmarshal response: %w", err)
+		}
 		if parsed.Error != nil {
 			return agentapp.CompletionOutput{}, fmt.Errorf("deepseek error [%s]: %s", parsed.Error.Code, parsed.Error.Message)
 		}
 		return agentapp.CompletionOutput{}, fmt.Errorf("deepseek HTTP error: %s", httpResp.Status)
 	}
-	if len(parsed.Choices) == 0 {
-		return agentapp.CompletionOutput{}, fmt.Errorf("deepseek returned empty choices")
+	return readStreamingCompletion(httpResp.Body, output)
+}
+
+func readStreamingCompletion(body io.Reader, output agentapp.AssistantOutputHandler) (agentapp.CompletionOutput, error) {
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	message := agentapp.DomainMessage{Role: "assistant"}
+	toolCalls := make(map[int]*agentapp.DomainToolCall)
+	order := make([]int, 0, 4)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			break
+		}
+
+		var chunk toolCompletionChunk
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			return agentapp.CompletionOutput{}, fmt.Errorf("unmarshal stream chunk: %w", err)
+		}
+		if chunk.Error != nil {
+			return agentapp.CompletionOutput{}, fmt.Errorf("deepseek error [%s]: %s", chunk.Error.Code, chunk.Error.Message)
+		}
+		for _, choice := range chunk.Choices {
+			if choice.Delta.Role != "" {
+				message.Role = choice.Delta.Role
+			}
+			if choice.Delta.Content != "" {
+				message.Content += choice.Delta.Content
+				if output != nil {
+					output(agentapp.AssistantDeltaEvent{
+						Content:   choice.Delta.Content,
+						Timestamp: time.Now(),
+					})
+				}
+			}
+			for _, tc := range choice.Delta.ToolCalls {
+				call, ok := toolCalls[tc.Index]
+				if !ok {
+					call = &agentapp.DomainToolCall{}
+					toolCalls[tc.Index] = call
+					order = append(order, tc.Index)
+				}
+				if tc.ID != "" {
+					call.ID = tc.ID
+				}
+				if tc.Type != "" {
+					call.Type = tc.Type
+				}
+				if tc.Function.Name != "" {
+					call.Name += tc.Function.Name
+				}
+				if tc.Function.Arguments != "" {
+					call.Arguments += tc.Function.Arguments
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return agentapp.CompletionOutput{}, fmt.Errorf("read stream: %w", err)
 	}
 
-	return agentapp.CompletionOutput{
-		Message: mapMessageBack(parsed.Choices[0].Message),
-	}, nil
+	if len(order) > 0 {
+		message.ToolCalls = make([]agentapp.DomainToolCall, 0, len(order))
+		for _, idx := range order {
+			message.ToolCalls = append(message.ToolCalls, *toolCalls[idx])
+		}
+	}
+	if strings.TrimSpace(message.Content) == "" && len(message.ToolCalls) == 0 {
+		return agentapp.CompletionOutput{}, fmt.Errorf("deepseek returned empty choices")
+	}
+	return agentapp.CompletionOutput{Message: message}, nil
 }
 
 func mapMessages(in []agentapp.DomainMessage) []toolCompletionMessage {

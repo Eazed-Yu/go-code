@@ -1,9 +1,20 @@
 # go-code
 
-单入口终端 AI 编程助手（`go-code`），行为对齐 `Claude Code` 的 CLI 语义，基于 `Cobra + Viper + DeepSeek(OpenAI 兼容接口)`，支持工具调用：
+单入口终端 AI 编程助手（`go-code`），行为对齐 `Claude Code` 的 CLI 语义，基于 `Cobra + Bubble Tea + Viper + DeepSeek(OpenAI 兼容接口)`，支持工具调用：
 
 - `run_command`：执行真实 shell 命令
 - `set_working_directory`：切换会话工作目录
+- `edit_file`：按字符串匹配原地编辑文件或创建新文件
+
+## 终端交互升级
+
+- 默认交互模式会显示 Bubble Tea 面板，而不是简单地向终端不断追加日志
+- LLM 回复会以真正流式 token 方式刷新到面板上半区
+- 下半区会显示最近工具历史列表，支持查看最近多次工具调用
+- 使用 `↑/↓` 选择工具历史，`Enter` 展开或折叠详情
+- 详情面板会展示摘要、耗时、结果，以及折叠后的 stdout/stderr
+- 标题右侧会持续刷新当前阶段耗时，超长内容会自动折叠
+- 执行中可使用 `Ctrl+C` 取消当前 prompt
 
 ## 用法
 
@@ -14,11 +25,6 @@ go run . --init-config
 # 进入交互会话
 go run .
 
-# 带初始提示进入会话
-go run . "请先查看项目结构，再修复测试失败"
-
-# 非交互执行并退出
-go run . -p "检查当前目录下的 Go 项目问题"
 ```
 
 ## 交互命令
@@ -47,9 +53,10 @@ go run . -p "检查当前目录下的 Go 项目问题"
 ## 架构
 
 - `cmd/`：单入口 CLI（REPL、`-p` 非交互、初始化配置）
-- `internal/application/agent/`：代理循环（模型响应 -> 工具执行 -> 回填工具结果）
+- `internal/application/agent/`：代理循环（模型响应 -> 工具执行 -> 回填工具结果）与工具 hook 事件
 - `internal/infrastructure/deepseek/`：DeepSeek Chat Completions 适配
 - `internal/infrastructure/shelltools/`：终端工具执行器
+- `internal/ui/runtime/`：Bubble Tea 执行期工具面板
 - `internal/config/`：配置加载与校验
 
 ## 检查

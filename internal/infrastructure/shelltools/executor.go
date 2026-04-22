@@ -1,15 +1,18 @@
 package shelltools
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	agentapp "github.com/eazed/go-code/internal/application/agent"
@@ -28,7 +31,7 @@ func NewExecutor(maxOutputChars int) *Executor {
 	return &Executor{maxOutputChars: maxOutputChars}
 }
 
-func (e *Executor) RunCommand(ctx context.Context, sessionCwd, command string, cwd string, timeoutSec int) (agentapp.ToolExecutionResult, error) {
+func (e *Executor) RunCommand(ctx context.Context, sessionCwd, command string, cwd string, timeoutSec int, output agentapp.ToolOutputHandler) (agentapp.ToolExecutionResult, error) {
 	resolved := resolveCwd(sessionCwd, cwd)
 	if timeoutSec <= 0 {
 		timeoutSec = 120
@@ -42,12 +45,28 @@ func (e *Executor) RunCommand(ctx context.Context, sessionCwd, command string, c
 	cmd.Dir = resolved
 	cmd.Env = os.Environ()
 
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return agentapp.ToolExecutionResult{}, fmt.Errorf("stdout pipe: %w", err)
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return agentapp.ToolExecutionResult{}, fmt.Errorf("stderr pipe: %w", err)
+	}
+
 	var stdoutBuf bytes.Buffer
 	var stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	if err := cmd.Start(); err != nil {
+		return agentapp.ToolExecutionResult{}, err
+	}
 
-	err := cmd.Run()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go streamCommandOutput(&wg, stdoutPipe, &stdoutBuf, "stdout", output)
+	go streamCommandOutput(&wg, stderrPipe, &stderrBuf, "stderr", output)
+
+	err = cmd.Wait()
+	wg.Wait()
 	stdout := truncateOutput(stdoutBuf.String(), e.maxOutputChars)
 	stderr := truncateOutput(stderrBuf.String(), e.maxOutputChars)
 
@@ -72,6 +91,40 @@ func (e *Executor) RunCommand(ctx context.Context, sessionCwd, command string, c
 	}
 
 	return result, nil
+}
+
+func streamCommandOutput(wg *sync.WaitGroup, reader io.Reader, buffer *bytes.Buffer, streamName string, output agentapp.ToolOutputHandler) {
+	defer wg.Done()
+
+	bufReader := bufio.NewReader(reader)
+	for {
+		chunk, err := bufReader.ReadString('\n')
+		if chunk != "" {
+			buffer.WriteString(chunk)
+			if output != nil {
+				output(agentapp.ToolOutputEvent{
+					StreamName: streamName,
+					Content:    chunk,
+					Timestamp:  time.Now(),
+				})
+			}
+		}
+
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return
+		}
+		if output != nil {
+			output(agentapp.ToolOutputEvent{
+				StreamName: "system",
+				Content:    fmt.Sprintf("%s stream error: %v", streamName, err),
+				Timestamp:  time.Now(),
+			})
+		}
+		return
+	}
 }
 
 func (e *Executor) SetWorkingDirectory(sessionCwd, target string) (string, error) {

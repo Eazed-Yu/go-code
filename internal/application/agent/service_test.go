@@ -8,7 +8,10 @@ import (
 
 type fakeLLMClient struct{}
 
-func (f *fakeLLMClient) CreateCompletion(ctx context.Context, req CompletionInput) (CompletionOutput, error) {
+func (f *fakeLLMClient) CreateCompletion(ctx context.Context, req CompletionInput, output AssistantOutputHandler) (CompletionOutput, error) {
+	if output != nil {
+		output(AssistantDeltaEvent{Content: "partial"})
+	}
 	return CompletionOutput{}, nil
 }
 
@@ -18,11 +21,19 @@ type fakeToolExecutor struct {
 	lastOldString  string
 	lastNewString  string
 	lastReplaceAll bool
+	runCommandHits int
 	result         ToolExecutionResult
 }
 
-func (f *fakeToolExecutor) RunCommand(ctx context.Context, sessionCwd, command string, cwd string, timeoutSec int) (ToolExecutionResult, error) {
-	return ToolExecutionResult{}, nil
+func (f *fakeToolExecutor) RunCommand(ctx context.Context, sessionCwd, command string, cwd string, timeoutSec int, output ToolOutputHandler) (ToolExecutionResult, error) {
+	f.runCommandHits++
+	if output != nil {
+		output(ToolOutputEvent{
+			StreamName: "stdout",
+			Content:    "hello\n",
+		})
+	}
+	return f.result, nil
 }
 
 func (f *fakeToolExecutor) SetWorkingDirectory(sessionCwd, target string) (string, error) {
@@ -100,5 +111,95 @@ func TestExecuteToolCallEditFileRequiresPath(t *testing.T) {
 	}
 	if !strings.Contains(result.Message, "missing file_path") {
 		t.Fatalf("unexpected message: %s", result.Message)
+	}
+}
+
+func TestExecuteToolCallRunCommandTriggersHooks(t *testing.T) {
+	exec := &fakeToolExecutor{
+		result: ToolExecutionResult{
+			OK:      true,
+			Cwd:     "/tmp/project",
+			Message: "done",
+		},
+	}
+	svc := &Service{
+		client:        &fakeLLMClient{},
+		tools:         exec,
+		model:         "test-model",
+		maxToolRounds: 1,
+		defaultCwd:    "/tmp/project",
+	}
+	session := &Session{Cwd: "/tmp/project"}
+
+	var started bool
+	var streamed bool
+	var finished bool
+	result := svc.executeToolCall(context.Background(), session, DomainToolCall{
+		ID:        "call-2",
+		Name:      "run_command",
+		Arguments: `{"command":"echo hi","cwd":".","timeout_ms":1000}`,
+	}, HookFuncs{
+		ToolStart: func(event ToolStartEvent) {
+			started = true
+			if event.Title == "" || event.Summary == "" {
+				t.Fatalf("unexpected start event: %+v", event)
+			}
+		},
+		ToolOutput: func(event ToolOutputEvent) {
+			if strings.Contains(event.Content, "hello") {
+				streamed = true
+			}
+		},
+		ToolFinish: func(event ToolFinishEvent) {
+			finished = true
+			if !event.Result.OK {
+				t.Fatalf("expected ok result in finish event")
+			}
+		},
+	})
+
+	if !result.OK {
+		t.Fatalf("expected success, got %+v", result)
+	}
+	if exec.runCommandHits != 1 {
+		t.Fatalf("expected run command to be invoked once")
+	}
+	if !started || !streamed || !finished {
+		t.Fatalf("hook sequence incomplete: started=%t streamed=%t finished=%t", started, streamed, finished)
+	}
+}
+
+func TestRunPromptTriggersAssistantHooks(t *testing.T) {
+	client := &fakeLLMClient{}
+	svc := &Service{
+		client:        client,
+		tools:         &fakeToolExecutor{},
+		model:         "test-model",
+		maxToolRounds: 1,
+		defaultCwd:    "/tmp/project",
+	}
+	session := svc.NewSession("system")
+
+	var started bool
+	var delta bool
+	var finished bool
+	_, err := svc.RunPrompt(context.Background(), &session, "hello", HookFuncs{
+		AssistantStart: func(event AssistantStartEvent) {
+			started = true
+		},
+		AssistantDelta: func(event AssistantDeltaEvent) {
+			if strings.Contains(event.Content, "partial") {
+				delta = true
+			}
+		},
+		AssistantFinish: func(event AssistantFinishEvent) {
+			finished = true
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !started || !delta || !finished {
+		t.Fatalf("assistant hook sequence incomplete: started=%t delta=%t finished=%t", started, delta, finished)
 	}
 }
